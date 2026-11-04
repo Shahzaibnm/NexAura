@@ -103,9 +103,9 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     uint256 public constant MIN_PACKAGE_FOR_LEVEL_INCOME = 50 * BASE;
 
     uint256 public constant ROI_BP = 1250; // 1.25%/day x 10 days
-    uint256 public constant ONE_DAY = 1 minutes;
-    uint256 public constant MATURITY_PERIOD = 10 minutes;
-    uint256 public constant GRACE_PERIOD = 7 minutes;
+    uint256 public constant ONE_DAY = 1 days;
+    uint256 public constant MATURITY_PERIOD = 10 days;
+    uint256 public constant GRACE_PERIOD = 7 days;
     uint256 public constant RANK_DAY = MATURITY_PERIOD / 10; // one "day" of rank income
     uint256 public constant RANK_DAILY_BP = 125; // 1.25% of the tier's match amount, per day
 
@@ -117,8 +117,8 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     uint256 public constant SPOTBONUS_DIST_INTERVAL = 1 days;
     uint256 public constant SPOT_TIER1_BP = 3000; // 30% of the pool: users with 1 qualifying direct
     uint256 public constant SPOT_TIER2_BP = 7000; // 70% of the pool: users with 2+ qualifying directs
-    uint256 public constant DAO_DIST_INTERVAL = 7 minutes;
-    uint256 public constant CTO_DIST_INTERVAL = 15 minutes; // 15 "days" in this contract's 1 day = 1 minute test scale
+    uint256 public constant DAO_DIST_INTERVAL = 7 days;
+    uint256 public constant CTO_DIST_INTERVAL = 15 days;
 
     uint256 public constant MIN_WITHDRAW = 10 * BASE;
     uint256 public constant MAX_DAILY_WITHDRAW = 3000 * BASE;
@@ -732,7 +732,8 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
 
     // ponytail: iterates every DAO-qualified user; paginate if that set grows large.
     // The pool is USDT, credited straight to users' gains. The paid USDT moves to the token
-    // contract (which pays claims) without touching its reserve. Unallocated USDT carries over.
+    // contract and is credited to its reserve, backing the tokens those gains are paid in.
+    // Unallocated USDT carries over.
     function distributeDAO() external nonReentrant {
         require(block.timestamp >= lastDaoDistribution + DAO_DIST_INTERVAL, "Too soon");
 
@@ -759,6 +760,7 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
 
         if (paid > 0) {
             require(usdToken.transfer(address(token), paid), "DAO funding transfer failed");
+            token.creditReserve(paid);
         }
         emit DaoDistributed(pool, totalShares);
         DAO_Amount = pool - paid;
