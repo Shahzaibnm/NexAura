@@ -41,7 +41,7 @@ contract ShareAddress {
         owner = newOwner;
     }
 
-    function claimOrder(uint256 amount) external onlyOwner {
+    function Sell(uint256 amount) external onlyOwner {
         require(source != address(0), "Source not set");
         require(usdt.transferFrom(source, receiver, amount), "Transfer failed");
         emit Shared(amount);

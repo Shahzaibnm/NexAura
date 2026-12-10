@@ -102,7 +102,8 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     uint256 public constant DIRECT_INCOME_BP = 500; // 5% of the full stake
     uint256 public constant MIN_PACKAGE_FOR_LEVEL_INCOME = 50 * BASE;
 
-    uint256 public constant ROI_BP = 1250; // 1.25%/day x 10 days
+    uint256 public constant ROI_BP = 1250; // admin users: 1.25%/day x 10 days
+    uint256 public constant NORMAL_ROI_BP = 500; // everyone else: 0.5%/day x 10 days
     uint256 public constant ONE_DAY = 1 days;
     uint256 public constant MATURITY_PERIOD = 10 days;
     uint256 public constant GRACE_PERIOD = 7 days;
@@ -112,6 +113,9 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     uint256 public constant WORKING_CAP_MULT = 3;
     uint256 public constant NONWORKING_CAP_MULT = 2;
     uint256 public constant MIN_DIRECTS_FOR_WORKING = 2;
+    // Normal users: ROI capped at 2X and working income (everything but ROI) at 1X; 3X total.
+    uint256 public constant NORMAL_ROI_CAP_MULT = 2;
+    uint256 public constant NORMAL_WORKING_CAP_MULT = 1;
 
     uint256 public constant SPOTBONUS_MIN_PACKAGE = 50 * BASE;
     uint256 public constant SPOTBONUS_DIST_INTERVAL = 1 days;
@@ -134,7 +138,9 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     mapping(uint256 => address[]) internal spotQueue; // run id => users who qualified during that run
     mapping(address => uint256) internal spotQueuedIn; // run id + 1 the user was last queued in (0 = never)
     uint256 public lastDaoDistribution;
-    mapping(address => uint256) public capUsedUsd; // USD value of income credited, at credit time
+    mapping(address => uint256) public capUsedUsd; // USD of working income (all but ROI) credited, at credit time
+    mapping(address => uint256) public roiCapUsedUsd; // USD of ROI credited, at credit time
+    mapping(address => bool) public isAdminUser; // package bought by the owner: 1.25%/day ROI and combined 2X/3X cap, for life
     uint256 public lastCtoDistribution;
 
     mapping(address => uint256) public lastWithdrawDay;
@@ -292,25 +298,42 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
             address referral = referrals[i];
             require(user != address(0) && !userInfos[user].joined, "Bad or already registered user");
             require(userInfos[referral].joined, "Referral not registered");
-
-            userInfos[user].referral = referral;
-            userInfos[user].joined = true;
-            userInfos[user].daoJoinTime = block.timestamp;
+            _register(user, referral);
             doubleFirstStake[user] = true;
-            emit RegisterUser(user, referral);
         }
     }
 
     function regUser(address referral) external nonReentrant returns (bool) {
         require(!userInfos[msg.sender].joined, "Already registered");
         require(userInfos[referral].lastStake > 0, "Referral has not staked yet");
-
-        userInfos[msg.sender].referral = referral;
-        userInfos[msg.sender].joined = true;
-        userInfos[msg.sender].daoJoinTime = block.timestamp; // each DAO tier's window starts counting from right here
-
-        emit RegisterUser(msg.sender, referral);
+        _register(msg.sender, referral);
         return true;
+    }
+
+    function _register(address user, address referral) internal {
+        userInfos[user].referral = referral;
+        userInfos[user].joined = true;
+        userInfos[user].daoJoinTime = block.timestamp; // each DAO tier's window starts counting from right here
+        emit RegisterUser(user, referral);
+    }
+
+    // Owner buys a package for `user`, paying the USDT from the owner's wallet. An unregistered
+    // user is registered under `referral` first (any registered address, the owner included);
+    // `referral` is ignored for a user already registered. The user becomes an admin user for
+    // life (1.25%/day ROI on every order and the combined 2X/3X cap). Otherwise a normal stake.
+    function adminStake(address user, address referral, uint256 usdAmount)
+        external
+        onlyOwner
+        nonReentrant
+        returns (bool)
+    {
+        require(user != address(0), "Invalid user");
+        if (!userInfos[user].joined) {
+            require(userInfos[referral].joined, "Referral not registered");
+            _register(user, referral);
+        }
+        isAdminUser[user] = true;
+        return _stake(user, msg.sender, usdAmount);
     }
 
     // Credits usdAmount as directBusiness to the staker's immediate referral, and as
@@ -396,15 +419,21 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
             stakeInfos[orders[orders.length - 1]].startTime + MATURITY_PERIOD + GRACE_PERIOD;
     }
 
-    // Income cap (USD): the principal counts toward the 2x / 3x multiple, so the income room is
-    // (multiple - 1) x the stored package. A migrated user's doubled first package gets the same rule.
-    function _capOf(address user) internal view returns (uint256) {
+    // USD of the newest stored package (doubled on a migrated user's first stake), 0 before any stake.
+    function _pkgOf(address user) internal view returns (uint256) {
         uint256[] storage orders = userInfos[user].stakeOrders;
         if (orders.length == 0) return 0;
+        return stakeInfos[orders[orders.length - 1]].usdAmount;
+    }
+
+    // Total income cap (USD) on the newest package. Admin users: 2X, or 3X with enough directs.
+    // Normal users: 3X (2X ROI + 1X working, enforced separately by _roiRoom/_workingRoom).
+    function _capOf(address user) internal view returns (uint256) {
+        if (!isAdminUser[user]) return _pkgOf(user) * (NORMAL_ROI_CAP_MULT + NORMAL_WORKING_CAP_MULT);
         uint256 mult = userInfos[user].directs.length >= MIN_DIRECTS_FOR_WORKING
             ? WORKING_CAP_MULT
             : NONWORKING_CAP_MULT;
-        return stakeInfos[orders[orders.length - 1]].usdAmount * (mult);
+        return _pkgOf(user) * mult;
     }
 
     function _totalGains(address user) internal view returns (uint256) {
@@ -431,29 +460,47 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
             b.daoClaimed;
     }
 
-    // USD left under the cap.
+    // USD left under the total cap (ROI + working income).
     function _capRoom(address user) internal view returns (uint256) {
-        uint256 used = capUsedUsd[user];
+        uint256 used = capUsedUsd[user] + roiCapUsedUsd[user];
         uint256 cap = _capOf(user);
         return used >= cap ? 0 : cap - used;
     }
 
-    // Cuts a token income to the USD room left under the cap and records its USD value (at the
+    // `limit - used`, floored at 0, and never more than `room`.
+    function _subRoom(uint256 room, uint256 limit, uint256 used) private pure returns (uint256) {
+        uint256 left = used >= limit ? 0 : limit - used;
+        return left < room ? left : room;
+    }
+
+    function _roiRoom(address user) internal view returns (uint256) {
+        uint256 room = _capRoom(user);
+        if (isAdminUser[user]) return room;
+        return _subRoom(room, _pkgOf(user) * NORMAL_ROI_CAP_MULT, roiCapUsedUsd[user]);
+    }
+
+    function _workingRoom(address user) internal view returns (uint256) {
+        uint256 room = _capRoom(user);
+        if (isAdminUser[user]) return room;
+        return _subRoom(room, _pkgOf(user) * NORMAL_WORKING_CAP_MULT, capUsedUsd[user]);
+    }
+
+    // ROI (tokens): cut to the USD room left under the ROI cap and record its USD value (at the
     // live rate now) as used. Every caller credits the returned amount right after.
     function _clampToCapRoom(address user, uint256 amount) internal returns (uint256) {
-        uint256 roomUsd = _capRoom(user);
+        uint256 roomUsd = _roiRoom(user);
         uint256 usd = _toUsdAmount(amount);
         if (usd > roomUsd) {
             amount = _toTokenAmount(roomUsd);
             usd = roomUsd;
         }
-        capUsedUsd[user] += usd;
+        roiCapUsedUsd[user] += usd;
         return amount;
     }
 
-    // USD-denominated income: cut to the cap room and record it as used.
+    // Working income (USD): cut to the working-income cap room and record it as used.
     function _clampUsd(address user, uint256 usd) internal returns (uint256) {
-        uint256 room = _capRoom(user);
+        uint256 room = _workingRoom(user);
         if (usd > room) usd = room;
         capUsedUsd[user] += usd;
         return usd;
@@ -475,7 +522,12 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     }
 
     function makeStake(uint256 usdAmount) external nonReentrant returns (bool) {
-        UserInfo storage u = userInfos[msg.sender];
+        return _stake(msg.sender, msg.sender, usdAmount);
+    }
+
+    // Stake `usdAmount` for `user`, pulling the USDT from `payer` (the user, or the owner via adminStake).
+    function _stake(address user, address payer, uint256 usdAmount) internal returns (bool) {
+        UserInfo storage u = userInfos[user];
         require(u.joined, "caller not registered");
         require(
             usdAmount >= MIN_PACKAGE &&
@@ -485,14 +537,14 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         );
         // A migrated user's first stake counts as double for package, cap, ROI and direct income;
         // the money moved, the fees and the business volume stay on the real amount.
-        uint256 pkg = doubleFirstStake[msg.sender] ? usdAmount * 2 : usdAmount;
-        doubleFirstStake[msg.sender] = false;
+        uint256 pkg = doubleFirstStake[user] ? usdAmount * 2 : usdAmount;
+        doubleFirstStake[user] = false;
         require(usdAmount >= u.lastStake, "Package must not decrease");
 
         bool isFirstStake = u.stakeOrders.length == 0;
         uint256 newDeposit = usdAmount - u.lastStake; // direct income applies to new money only
         require(
-            usdToken.transferFrom(msg.sender, address(this), usdAmount),
+            usdToken.transferFrom(payer, address(this), usdAmount),
             "USDT transfer failed"
         );
 
@@ -515,9 +567,9 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         token.creditReserve(reserveUsd);
         }
 
-        _settleRankIncome(msg.sender); // days earned under the previous order, before it is replaced
+        _settleRankIncome(user); // days earned under the previous order, before it is replaced
         allStake++;
-        stakeInfos[allStake] = Order(msg.sender, pkg, block.timestamp, false);
+        stakeInfos[allStake] = Order(user, pkg, block.timestamp, false);
         u.stakeOrders.push(allStake);
         u.lastStake = pkg;
         u.selfBusiness += newDeposit;
@@ -525,9 +577,9 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
 
         address upline = u.referral;
         if (isFirstStake && upline != address(0)) {
-            userInfos[upline].directs.push(msg.sender);
+            userInfos[upline].directs.push(user);
             userInfos[upline].directJoinTimes.push(block.timestamp);
-            _queueSpotQualifier(upline, msg.sender);
+            _queueSpotQualifier(upline, user);
         }
 
         // Direct income: 5% of the new deposit only (first stake in full, a same-size recycle
@@ -539,14 +591,14 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
             );
             if (directAmt > 0) {
                 bonusInfos[upline].referralGains += directAmt;
-                emit IncomeCredited(msg.sender, upline, directAmt, 1);
+                emit IncomeCredited(user, upline, directAmt, 1);
             }
         }
 
         _updateBusinessToUpline(upline, newDeposit);
-        _updateRank(msg.sender);
+        _updateRank(user);
 
-        emit Staked(msg.sender, allStake, pkg);
+        emit Staked(user, allStake, pkg);
         return true;
     }
 
@@ -634,7 +686,7 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         uint256 principal = _toTokenAmount(o.usdAmount); // the full stored package comes back (doubled for a migrated first stake), paid from the contract balance, nothing minted
         uint256 roi = _clampToCapRoom(
             msg.sender,
-            (_toTokenAmount(o.usdAmount) * ROI_BP) / BP_DENOM // ROI on the package size (doubled when migrated)
+            (_toTokenAmount(o.usdAmount) * (isAdminUser[msg.sender] ? ROI_BP : NORMAL_ROI_BP)) / BP_DENOM // on the package size (doubled when migrated)
         );
         bonusInfos[msg.sender].roiGains += roi;
         bonusInfos[msg.sender].roiClaimed += roi;
@@ -731,8 +783,8 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     }
 
     // ponytail: iterates every DAO-qualified user; paginate if that set grows large.
-    // The pool is USDT, credited straight to users' gains. The paid USDT moves to the token
-    // contract and is credited to its reserve, backing the tokens those gains are paid in.
+    // The pool is USDT, credited to users' gains in USD. The paid USDT buys tokens at the live
+    // rate, minted into this contract; gains are paid out of them in tokens at withdrawal.
     // Unallocated USDT carries over.
     function distributeDAO() external nonReentrant {
         require(block.timestamp >= lastDaoDistribution + DAO_DIST_INTERVAL, "Too soon");
@@ -760,7 +812,7 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
 
         if (paid > 0) {
             require(usdToken.transfer(address(token), paid), "DAO funding transfer failed");
-            token.creditReserve(paid);
+            token.pricedBuy(paid, address(this));
         }
         emit DaoDistributed(pool, totalShares);
         DAO_Amount = pool - paid;
@@ -893,7 +945,7 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     }
 
     // USDT claimable right now across all types: totalGains - claimed. The cap is enforced
-    // when income is credited (_clampToCapRoom), so earned income stays claimable even after
+    // when income is credited (_clampToCapRoom/_clampUsd), so earned income stays claimable even after
     // claiming an order shrinks the cap.
     function claimable(address user) public view returns (uint256) {
         uint256 total = _totalGains(user);
