@@ -5,10 +5,17 @@ interface INexauraToken {
     function balanceOf(address account) external view returns (uint256);
     function rateInUSDT() external view returns (uint256);
     function insurancePoolAddress() external view returns (address);
-    function pricedBuy(uint256 usdAmount, address forAddress) external returns (uint256);
+    function pricedBuy(
+        uint256 usdAmount,
+        address forAddress
+    ) external returns (uint256);
     function creditReserve(uint256 usdAmount) external;
     function transfer(address to, uint256 amount) external returns (bool);
-    function transferFrom(address from, address to, uint256 amount) external returns (bool);
+    function transferFrom(
+        address from,
+        address to,
+        uint256 amount
+    ) external returns (bool);
 }
 
 interface IUSDLike {
@@ -88,6 +95,7 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     INexauraToken public token;
     IUSDLike public usdToken;
     address public creatorFeeAddress;
+    address public packageContract; // NexauraPackage: may mint and pay through the hooks below
 
     uint256 internal constant BASE = 1e18;
     uint256 internal constant BP_DENOM = 10000;
@@ -224,7 +232,12 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
 
     event RegisterUser(address indexed user, address indexed referral);
     event Staked(address indexed user, uint256 orderId, uint256 usdAmount);
-    event OrderClaimed(address indexed user, uint256 orderId, uint256 principal, uint256 roi);
+    event OrderClaimed(
+        address indexed user,
+        uint256 orderId,
+        uint256 principal,
+        uint256 roi
+    );
     event IncomeCredited(
         address indexed from,
         address indexed to,
@@ -236,7 +249,12 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     event DaoShareUpdated(address indexed user, uint256 newShare);
     event DaoDistributed(uint256 pool, uint256 totalShares);
     event SpotBonusDistributed(uint256 pool, uint256 qualifiedCount);
-    event CtoDistributed(uint256 revenueUsd, uint256 core1, uint256 core2, uint256 core3);
+    event CtoDistributed(
+        uint256 revenueUsd,
+        uint256 core1,
+        uint256 core2,
+        uint256 core3
+    );
     event Withdrawn(
         address indexed user,
         uint256 grossAmount,
@@ -250,7 +268,10 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         address _creatorFeeAddress
     ) Ownable(_owner) {
         require(_usdtAddress != address(0), "Invalid USDT address");
-        require(_creatorFeeAddress != address(0), "Invalid creator fee address");
+        require(
+            _creatorFeeAddress != address(0),
+            "Invalid creator fee address"
+        );
         usdToken = IUSDLike(_usdtAddress);
         creatorFeeAddress = _creatorFeeAddress;
 
@@ -288,15 +309,53 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         token = INexauraToken(_token);
     }
 
+    // ---- Hooks for NexauraPackage (the token only lets this contract mint and move tokens) ----
+
+    modifier onlyPackage() {
+        require(msg.sender == packageContract, "Only package contract");
+        _;
+    }
+
+    function setPackageContract(address _package) external onlyOwner {
+        require(_package != address(0), "Invalid package contract");
+        packageContract = _package;
+    }
+
+    function packageUser(
+        address user
+    ) external view returns (bool joined, address referral) {
+        return (userInfos[user].joined, userInfos[user].referral);
+    }
+
+    // The package contract has already sent `usdAmount` USDT here; split and mint it like a stake.
+    function packageMint(uint256 usdAmount) external onlyPackage nonReentrant {
+        _splitAndMint(usdAmount);
+    }
+
+    // Pays `usdAmount` worth of tokens at the live rate from this contract's balance.
+    // ponytail: no insurance-pool fallback; reverts when short. Add it like claimOrder if needed.
+    function packagePay(
+        address to,
+        uint256 usdAmount
+    ) external onlyPackage nonReentrant {
+        require(token.transfer(to, _toTokenAmount(usdAmount)), "Payout transfer failed");
+    }
+
     // Owner-only import of existing users (wallet + referrer, in referral order so a referrer is
     // registered before its downline). Their first stake counts as a double package (see makeStake).
     // ponytail: wallet + referral only; extend the arrays if balances/ranks must be imported too.
-    function migrateUsers(address[] calldata users, address[] calldata referrals) external onlyOwner {
+    function migrateUsers(
+        address[] calldata users,
+        address[] calldata referrals
+    ) external onlyOwner {
         require(users.length == referrals.length, "Length mismatch");
         for (uint256 i; i < users.length; i++) {
             address user = users[i];
             address referral = referrals[i];
-            require(user != address(0) && !userInfos[user].joined, "Bad or already registered user");
+            require(
+                user != address(0) && !userInfos[user].joined,
+                "Bad or already registered user"
+            );
             require(userInfos[referral].joined, "Referral not registered");
             _register(user, referral);
             doubleFirstStake[user] = true;
@@ -305,7 +364,10 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
 
     function regUser(address referral) external nonReentrant returns (bool) {
         require(!userInfos[msg.sender].joined, "Already registered");
-        require(userInfos[referral].lastStake > 0, "Referral has not staked yet");
+        require(
+            userInfos[referral].lastStake > 0,
+            "Referral has not staked yet"
+        );
         _register(msg.sender, referral);
         return true;
     }
@@ -321,12 +383,11 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     // user is registered under `referral` first (any registered address, the owner included);
     // `referral` is ignored for a user already registered. The user becomes an admin user for
     // life (1.25%/day ROI on every order and the combined 2X/3X cap). Otherwise a normal stake.
-    function adminStake(address user, address referral, uint256 usdAmount)
-        external
-        onlyOwner
-        nonReentrant
-        returns (bool)
-    {
+    function adminStake(
+        address user,
+        address referral,
+        uint256 usdAmount
+    ) external onlyOwner nonReentrant returns (bool) {
         require(user != address(0), "Invalid user");
         if (!userInfos[user].joined) {
             require(userInfos[referral].joined, "Referral not registered");
@@ -401,7 +462,8 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
                 strong >= tier.teamBusiness / 2 &&
                 others >= tier.teamBusiness / 2
             ) {
-                if (u.rank > 0) _settleRankIncome(user); // pay days earned at the old rank
+                if (u.rank > 0)
+                    _settleRankIncome(user); // pay days earned at the old rank
                 else u.lastRankPay = block.timestamp; // income starts from the first rank
                 u.rank = uint8(t);
                 emit RankUpdated(user, uint8(t));
@@ -416,7 +478,9 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         if (orders.length == 0) return false;
         return
             block.timestamp <
-            stakeInfos[orders[orders.length - 1]].startTime + MATURITY_PERIOD + GRACE_PERIOD;
+            stakeInfos[orders[orders.length - 1]].startTime +
+                MATURITY_PERIOD +
+                GRACE_PERIOD;
     }
 
     // USD of the newest stored package (doubled on a migrated user's first stake), 0 before any stake.
@@ -429,7 +493,9 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     // Total income cap (USD) on the newest package. Admin users: 2X, or 3X with enough directs.
     // Normal users: 3X (2X ROI + 1X working, enforced separately by _roiRoom/_workingRoom).
     function _capOf(address user) internal view returns (uint256) {
-        if (!isAdminUser[user]) return _pkgOf(user) * (NORMAL_ROI_CAP_MULT + NORMAL_WORKING_CAP_MULT);
+        if (!isAdminUser[user])
+            return
+                _pkgOf(user) * (NORMAL_ROI_CAP_MULT + NORMAL_WORKING_CAP_MULT);
         uint256 mult = userInfos[user].directs.length >= MIN_DIRECTS_FOR_WORKING
             ? WORKING_CAP_MULT
             : NONWORKING_CAP_MULT;
@@ -468,7 +534,11 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     }
 
     // `limit - used`, floored at 0, and never more than `room`.
-    function _subRoom(uint256 room, uint256 limit, uint256 used) private pure returns (uint256) {
+    function _subRoom(
+        uint256 room,
+        uint256 limit,
+        uint256 used
+    ) private pure returns (uint256) {
         uint256 left = used >= limit ? 0 : limit - used;
         return left < room ? left : room;
     }
@@ -476,18 +546,31 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     function _roiRoom(address user) internal view returns (uint256) {
         uint256 room = _capRoom(user);
         if (isAdminUser[user]) return room;
-        return _subRoom(room, _pkgOf(user) * NORMAL_ROI_CAP_MULT, roiCapUsedUsd[user]);
+        return
+            _subRoom(
+                room,
+                _pkgOf(user) * NORMAL_ROI_CAP_MULT,
+                roiCapUsedUsd[user]
+            );
     }
 
     function _workingRoom(address user) internal view returns (uint256) {
         uint256 room = _capRoom(user);
         if (isAdminUser[user]) return room;
-        return _subRoom(room, _pkgOf(user) * NORMAL_WORKING_CAP_MULT, capUsedUsd[user]);
+        return
+            _subRoom(
+                room,
+                _pkgOf(user) * NORMAL_WORKING_CAP_MULT,
+                capUsedUsd[user]
+            );
     }
 
     // ROI (tokens): cut to the USD room left under the ROI cap and record its USD value (at the
     // live rate now) as used. Every caller credits the returned amount right after.
-    function _clampToCapRoom(address user, uint256 amount) internal returns (uint256) {
+    function _clampToCapRoom(
+        address user,
+        uint256 amount
+    ) internal returns (uint256) {
         uint256 roomUsd = _roiRoom(user);
         uint256 usd = _toUsdAmount(amount);
         if (usd > roomUsd) {
@@ -526,7 +609,11 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     }
 
     // Stake `usdAmount` for `user`, pulling the USDT from `payer` (the user, or the owner via adminStake).
-    function _stake(address user, address payer, uint256 usdAmount) internal returns (bool) {
+    function _stake(
+        address user,
+        address payer,
+        uint256 usdAmount
+    ) internal returns (bool) {
         UserInfo storage u = userInfos[user];
         require(u.joined, "caller not registered");
         require(
@@ -548,24 +635,7 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
             "USDT transfer failed"
         );
 
-        {
-        uint256 creatorCut = (usdAmount * CREATOR_FEE_BP) / BP_DENOM;
-        uint256 daoCut = (usdAmount * DAO_FEE_BP) / BP_DENOM; // full package, recycles included
-        uint256 mintUsd = (usdAmount * (BP_DENOM - CREATOR_FEE_BP - DAO_FEE_BP - LIQUIDITY_FEE_BP)) /
-            BP_DENOM;
-        uint256 reserveUsd = usdAmount - creatorCut - daoCut - mintUsd; // the 9% reserve share
-
-        require(usdToken.transfer(creatorFeeAddress, creatorCut), "Creator USDT transfer failed");
-        DAO_Amount += daoCut;
-        // 81% of the package backs locked user tokens; the remaining 9% increases the reserve
-        // without minting. The DAO's cut stays here as USDT until an eligible distribution.
-        require(
-            usdToken.transfer(address(token), mintUsd + reserveUsd),
-            "Mint funding transfer failed"
-        );
-        token.pricedBuy(mintUsd, address(this)); // locked here
-        token.creditReserve(reserveUsd);
-        }
+        _splitAndMint(usdAmount);
 
         _settleRankIncome(user); // days earned under the previous order, before it is replaced
         allStake++;
@@ -602,16 +672,63 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         return true;
     }
 
+    // Splits USDT already held here: creator fee, DAO cut, 81% minted as locked tokens, 9% to reserve.
+    function _splitAndMint(uint256 usdAmount) internal {
+        uint256 creatorCut = (usdAmount * CREATOR_FEE_BP) / BP_DENOM;
+        uint256 daoCut = (usdAmount * DAO_FEE_BP) / BP_DENOM; // full package, recycles included
+        uint256 mintUsd = (usdAmount *
+            (BP_DENOM - CREATOR_FEE_BP - DAO_FEE_BP - LIQUIDITY_FEE_BP)) /
+            BP_DENOM;
+        uint256 reserveUsd = usdAmount - creatorCut - daoCut - mintUsd; // the 9% reserve share
+
+        require(
+            usdToken.transfer(creatorFeeAddress, creatorCut),
+            "Creator USDT transfer failed"
+        );
+        DAO_Amount += daoCut;
+        // 81% of the package backs locked user tokens; the remaining 9% increases the reserve
+        // without minting. The DAO's cut stays here as USDT until an eligible distribution.
+        require(
+            usdToken.transfer(address(token), mintUsd + reserveUsd),
+            "Mint funding transfer failed"
+        );
+        token.pricedBuy(mintUsd, address(this)); // locked here
+        token.creditReserve(reserveUsd);
+    }
+
     function levelIncomeBp() public pure returns (uint16[21] memory) {
-        return [
-            500, 300, 150, 150, 100, 100, 50, 50, 50, 25, 25,
-            25, 15, 15, 15, 15, 15, 25, 25, 50, 100
-        ];
+        return
+            [
+                500,
+                300,
+                150,
+                150,
+                100,
+                100,
+                50,
+                50,
+                50,
+                25,
+                25,
+                25,
+                15,
+                15,
+                15,
+                15,
+                15,
+                25,
+                25,
+                50,
+                100
+            ];
     }
 
     // Pays levels 1-21 (level 1 = first upline, 5%), as a % of the ROI the claimer just collected,
     // valued in USDT at the live rate.
-    function _distributeLevelIncome(address claimer, uint256 roiTokens) internal {
+    function _distributeLevelIncome(
+        address claimer,
+        uint256 roiTokens
+    ) internal {
         uint256 roiUsd = _toUsdAmount(roiTokens);
         uint16[21] memory bp = levelIncomeBp();
         address upline = userInfos[claimer].referral;
@@ -639,15 +756,17 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         uint256[] storage orders = u.stakeOrders;
         if (u.rank == 0 || orders.length == 0) return;
 
-        uint256 end = stakeInfos[orders[orders.length - 1]].startTime + MATURITY_PERIOD + GRACE_PERIOD;
+        uint256 end = stakeInfos[orders[orders.length - 1]].startTime +
+            MATURITY_PERIOD +
+            GRACE_PERIOD;
         uint256 to = block.timestamp < end ? block.timestamp : end;
         if (to > u.lastRankPay) {
             uint256 days_ = (to - u.lastRankPay) / RANK_DAY;
             if (days_ > 0) {
                 u.lastRankPay += days_ * RANK_DAY;
                 RankTier storage tier = rankTiers[u.rank - 1];
-                uint256 dailyUsd = (((tier.teamBusiness * RANK_DAILY_BP) / BP_DENOM) *
-                    tier.incentiveBp) / BP_DENOM;
+                uint256 dailyUsd = (((tier.teamBusiness * RANK_DAILY_BP) /
+                    BP_DENOM) * tier.incentiveBp) / BP_DENOM;
                 uint256 amt = _clampUsd(user, dailyUsd * days_);
                 if (amt > 0) {
                     bonusInfos[user].teamGrowthGains += amt;
@@ -679,14 +798,21 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         Order storage o = stakeInfos[orderId];
         require(o.ownerAddress == msg.sender, "Not your order");
         require(!o.claimed, "Already claimed");
-        require(block.timestamp >= o.startTime + MATURITY_PERIOD, "Order not mature");
+        require(
+            block.timestamp >= o.startTime + MATURITY_PERIOD,
+            "Order not mature"
+        );
         uint256[] storage orders = userInfos[msg.sender].stakeOrders;
-        require(orders[orders.length - 1] > orderId, "Recycle required: buy next package first");
+        require(
+            orders[orders.length - 1] > orderId,
+            "Recycle required: buy next package first"
+        );
 
         uint256 principal = _toTokenAmount(o.usdAmount); // the full stored package comes back (doubled for a migrated first stake), paid from the contract balance, nothing minted
         uint256 roi = _clampToCapRoom(
             msg.sender,
-            (_toTokenAmount(o.usdAmount) * (isAdminUser[msg.sender] ? ROI_BP : NORMAL_ROI_BP)) / BP_DENOM // on the package size (doubled when migrated)
+            (_toTokenAmount(o.usdAmount) *
+                (isAdminUser[msg.sender] ? ROI_BP : NORMAL_ROI_BP)) / BP_DENOM // on the package size (doubled when migrated)
         );
         bonusInfos[msg.sender].roiGains += roi;
         bonusInfos[msg.sender].roiClaimed += roi;
@@ -710,11 +836,18 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
                 "Not covered by insurance"
             );
             require(
-                token.transferFrom(token.insurancePoolAddress(), address(this), amount),
+                token.transferFrom(
+                    token.insurancePoolAddress(),
+                    address(this),
+                    amount
+                ),
                 "Reserve top-up failed"
             );
         }
-        require(token.transfer(creatorFeeAddress, creatorCut), "Creator transfer failed");
+        require(
+            token.transfer(creatorFeeAddress, creatorCut),
+            "Creator transfer failed"
+        );
         require(token.transfer(msg.sender, net), "Payout transfer failed");
         totalPaidUsd[msg.sender] += _toUsdAmount(roi - creatorCut - spotCut); // reward part only
 
@@ -729,7 +862,10 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         uint256 combined = u.directBusiness + u.totalTeamBusiness;
         for (uint256 t = 3; t > 0; t--) {
             CtoTier storage tier = ctoTiers[t - 1];
-            if (u.directBusiness >= tier.directBusiness || combined >= tier.teamBusiness) {
+            if (
+                u.directBusiness >= tier.directBusiness ||
+                combined >= tier.teamBusiness
+            ) {
                 return uint8(t);
             }
         }
@@ -749,7 +885,10 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     // Anyone can call once per interval. Each tier's pool (tier % of the period's stake volume)
     // is split equally among that tier's qualified users; a user only collects their highest tier.
     function distributeCTO() external nonReentrant {
-        require(block.timestamp >= lastCtoDistribution + CTO_DIST_INTERVAL, "Too soon");
+        require(
+            block.timestamp >= lastCtoDistribution + CTO_DIST_INTERVAL,
+            "Too soon"
+        );
 
         address[] storage list = ctoQualifiedUsers;
         uint8[] memory tierOf = new uint8[](list.length);
@@ -765,7 +904,9 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         uint256[3] memory perUser;
         for (uint256 t; t < 3; t++) {
             if (counts[t] > 0) {
-                perUser[t] = ((monthVolumeUsd * ctoTiers[t].bonusBp) / BP_DENOM) / counts[t];
+                perUser[t] =
+                    ((monthVolumeUsd * ctoTiers[t].bonusBp) / BP_DENOM) /
+                    counts[t];
             }
         }
         for (uint256 i; i < list.length; i++) {
@@ -787,7 +928,10 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     // rate, minted into this contract; gains are paid out of them in tokens at withdrawal.
     // Unallocated USDT carries over.
     function distributeDAO() external nonReentrant {
-        require(block.timestamp >= lastDaoDistribution + DAO_DIST_INTERVAL, "Too soon");
+        require(
+            block.timestamp >= lastDaoDistribution + DAO_DIST_INTERVAL,
+            "Too soon"
+        );
 
         uint256 totalShares;
         for (uint256 i; i < daoQualifiedUsers.length; i++) {
@@ -811,7 +955,10 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         }
 
         if (paid > 0) {
-            require(usdToken.transfer(address(token), paid), "DAO funding transfer failed");
+            require(
+                usdToken.transfer(address(token), paid),
+                "DAO funding transfer failed"
+            );
             token.pricedBuy(paid, address(this));
         }
         emit DaoDistributed(pool, totalShares);
@@ -826,14 +973,21 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         uint256 len = u.directJoinTimes.length;
         for (uint256 i = len; i > 0 && (len - i) < 20; i--) {
             if (u.directJoinTimes[i - 1] <= lastSpotBonusDistribution) break;
-            if (userInfos[u.directs[i - 1]].lastStake >= SPOTBONUS_MIN_PACKAGE && ++count == 2) return 2;
+            if (
+                userInfos[u.directs[i - 1]].lastStake >=
+                SPOTBONUS_MIN_PACKAGE &&
+                ++count == 2
+            ) return 2;
         }
     }
 
     // Queues the upline for the next spot distribution on their first $50+ direct of the run,
     // so nobody has to supply a list. The tier is worked out at distribution time.
     function _queueSpotQualifier(address upline, address joiner) internal {
-        if (userInfos[joiner].lastStake < SPOTBONUS_MIN_PACKAGE || spotQueuedIn[upline] == spotRunId + 1) return;
+        if (
+            userInfos[joiner].lastStake < SPOTBONUS_MIN_PACKAGE ||
+            spotQueuedIn[upline] == spotRunId + 1
+        ) return;
         spotQueuedIn[upline] = spotRunId + 1;
         spotQueue[spotRunId].push(upline);
     }
@@ -842,7 +996,11 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     // between users with 1 / 2+ qualifying directs, equally within each group. An empty group's
     // share, and whatever the caps leave unpaid, stays in the pool.
     function distributeSpotBonus() external nonReentrant {
-        require(block.timestamp >= lastSpotBonusDistribution + SPOTBONUS_DIST_INTERVAL, "Too soon");
+        require(
+            block.timestamp >=
+                lastSpotBonusDistribution + SPOTBONUS_DIST_INTERVAL,
+            "Too soon"
+        );
 
         address[] storage q = spotQueue[spotRunId];
         uint256[] memory tier = new uint256[](q.length);
@@ -882,7 +1040,12 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     )
         external
         view
-        returns (address ownerAddress, uint256 usdAmount, uint256 startTime, bool claimed)
+        returns (
+            address ownerAddress,
+            uint256 usdAmount,
+            uint256 startTime,
+            bool claimed
+        )
     {
         Order storage o = stakeInfos[orderId];
         return (o.ownerAddress, o.usdAmount, o.startTime, o.claimed);
@@ -897,7 +1060,8 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
 
     function _legsTotal(address user) internal view returns (uint256 total) {
         address[] storage directs = userInfos[user].directs;
-        for (uint256 i; i < directs.length; i++) total += _legBusiness(directs[i]);
+        for (uint256 i; i < directs.length; i++)
+            total += _legBusiness(directs[i]);
     }
 
     // Direct with the largest business (USD) and that business.
@@ -915,7 +1079,9 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     }
 
     // Total business (USD) of all legs except the strongest.
-    function getTeamsExcludingStrongest(address user) public view returns (uint256) {
+    function getTeamsExcludingStrongest(
+        address user
+    ) public view returns (uint256) {
         (, uint256 strong) = getStrongestLeg(user);
         return _legsTotal(user) - strong;
     }
@@ -931,7 +1097,12 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     )
         external
         view
-        returns (uint256 orderId, uint256 usdAmount, uint256 startTime, bool claimed)
+        returns (
+            uint256 orderId,
+            uint256 usdAmount,
+            uint256 startTime,
+            bool claimed
+        )
     {
         uint256[] storage orders = userInfos[user].stakeOrders;
         require(index < orders.length, "Invalid serial");
@@ -993,10 +1164,18 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         return _claimableOfType(u, b.daoGains, b.daoClaimed);
     }
 
-    event IncomeMovedToWallet(address indexed user, uint256 amount, uint8 gainType);
+    event IncomeMovedToWallet(
+        address indexed user,
+        uint256 amount,
+        uint8 gainType
+    );
 
     // Credit gross USDT value without transferring funds or charging withdrawal fees.
-    function _claimFromHeld(address user, uint256 amount, uint8 gainType) internal {
+    function _claimFromHeld(
+        address user,
+        uint256 amount,
+        uint8 gainType
+    ) internal {
         require(amount > 0, "Nothing to claim");
         withdrawalWallet[user] += amount;
         emit IncomeMovedToWallet(user, amount, gainType);
@@ -1005,9 +1184,14 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     // Only actual wallet payouts consume the daily limit and charge fees. Returns the USD amount
     // actually paid: less than requested when the staking contract is short and the insurance
     // room (lastStake - totalPaidUsd) is smaller. The caller keeps the difference in the wallet.
-    function _payFromWallet(address user, uint256 amount) internal returns (uint256) {
+    function _payFromWallet(
+        address user,
+        uint256 amount
+    ) internal returns (uint256) {
         bool insured = token.balanceOf(address(this)) <
-            _toTokenAmount(amount - (amount * WITHDRAW_SPOTBONUS_BP) / BP_DENOM);
+            _toTokenAmount(
+                amount - (amount * WITHDRAW_SPOTBONUS_BP) / BP_DENOM
+            );
         if (insured) {
             uint256 room = _insuredRoomUsd(user);
             require(room > 0, "Not covered by insurance");
@@ -1024,11 +1208,18 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         uint256 netTokens = _toTokenAmount(net);
         if (insured) {
             require(
-                token.transferFrom(token.insurancePoolAddress(), address(this), creatorTokens + netTokens),
+                token.transferFrom(
+                    token.insurancePoolAddress(),
+                    address(this),
+                    creatorTokens + netTokens
+                ),
                 "Reserve top-up failed"
             );
         }
-        require(token.transfer(creatorFeeAddress, creatorTokens), "Creator transfer failed");
+        require(
+            token.transfer(creatorFeeAddress, creatorTokens),
+            "Creator transfer failed"
+        );
         require(token.transfer(user, netTokens), "Payout transfer failed");
         totalPaidUsd[user] += net;
         emit Withdrawn(user, amount, net, 8);
@@ -1085,24 +1276,38 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         uint256 t;
 
         t = _min(b.referralGains - b.referralClaimed, room);
-        b.referralClaimed += t; room -= t; total += t;
+        b.referralClaimed += t;
+        room -= t;
+        total += t;
         t = _min(b.levelGains - b.levelClaimed, room);
-        b.levelClaimed += t; room -= t; total += t;
+        b.levelClaimed += t;
+        room -= t;
+        total += t;
         t = _min(b.teamGrowthGains - b.teamGrowthClaimed, room);
-        b.teamGrowthClaimed += t; room -= t; total += t;
+        b.teamGrowthClaimed += t;
+        room -= t;
+        total += t;
         t = _min(b.ctoGains - b.ctoClaimed, room);
-        b.ctoClaimed += t; room -= t; total += t;
+        b.ctoClaimed += t;
+        room -= t;
+        total += t;
         t = _min(b.spotBonusGains - b.spotBonusClaimed, room);
-        b.spotBonusClaimed += t; room -= t; total += t;
+        b.spotBonusClaimed += t;
+        room -= t;
+        total += t;
         t = _min(b.daoGains - b.daoClaimed, room);
-        b.daoClaimed += t; total += t;
+        b.daoClaimed += t;
+        total += t;
 
         _claimFromHeld(user, total, 8);
     }
 
     // Withdraws from the wallet under the usual rules (minimum, daily cap, creator and spot cuts).
     function withdrawFromWallet(uint256 amount) external nonReentrant {
-        require(amount > 0 && amount <= withdrawalWallet[msg.sender], "Insufficient wallet balance");
+        require(
+            amount > 0 && amount <= withdrawalWallet[msg.sender],
+            "Insufficient wallet balance"
+        );
         require(amount >= MIN_WITHDRAW, "Below minimum withdrawal");
         withdrawalWallet[msg.sender] -= amount;
         uint256 paid = _payFromWallet(msg.sender, amount);
