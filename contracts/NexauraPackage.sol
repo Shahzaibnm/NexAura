@@ -13,7 +13,8 @@ interface IUSDT {
 
 // Package sale for users already registered in the staking contract.
 // USDT goes to the staking contract, which splits and mints exactly like a stake; every payout
-// is in tokens at the live rate, paid by the staking contract.
+// is credited in USD to the user's withdrawal wallet here and paid out in tokens at the live
+// rate (by the staking contract) when the user withdraws.
 //
 // - Referral: the buyer's referrer gets 5% of the package at once.
 // - 3x line: packages queue in purchase order. Each purchase fills the first unfilled package
@@ -56,6 +57,7 @@ contract NexauraPackage {
     mapping(address => uint256) public quickDirects; // directs whose first purchase was in the window
     mapping(address => uint256) public totalInvested; // USD, all packages bought
     mapping(address => uint256) public totalEarned; // USD, referral + 15%/20% income paid
+    mapping(address => uint256) public withdrawalWallet; // USD credited, not yet withdrawn
 
     bool private locked;
 
@@ -63,6 +65,7 @@ contract NexauraPackage {
     event ReferralPaid(address indexed referrer, address indexed buyer, uint256 usdAmount);
     event PackageFilled(uint256 indexed id);
     event Claimed(address indexed user, uint256 indexed id, uint256 principal, uint256 income);
+    event Withdrawn(address indexed user, uint256 usdAmount);
 
     modifier nonReentrant() {
         require(!locked, "Reentrant call");
@@ -107,7 +110,7 @@ contract NexauraPackage {
         if (referrer != address(0)) {
             uint256 refAmt = _capped(referrer, (price * REFERRAL_BP) / BP_DENOM);
             if (refAmt > 0) {
-                staking.packagePay(referrer, refAmt);
+                withdrawalWallet[referrer] += refAmt;
                 emit ReferralPaid(referrer, msg.sender, refAmt);
             }
         }
@@ -162,8 +165,17 @@ contract NexauraPackage {
         require(canClaim(id), "Not claimable yet");
         p.claimed = true;
         uint256 income = _capped(msg.sender, incomeOf(id));
-        staking.packagePay(msg.sender, p.amount + income);
+        withdrawalWallet[msg.sender] += p.amount + income;
         emit Claimed(msg.sender, id, p.amount, income);
+    }
+
+    // Pays the whole wallet in tokens at the live rate.
+    function withdraw() external nonReentrant {
+        uint256 amount = withdrawalWallet[msg.sender];
+        require(amount > 0, "Nothing to withdraw");
+        withdrawalWallet[msg.sender] = 0;
+        staking.packagePay(msg.sender, amount);
+        emit Withdrawn(msg.sender, amount);
     }
 
     function packagesOf(address user) external view returns (uint256[] memory) {
