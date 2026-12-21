@@ -81,25 +81,25 @@ describe("V2 changes", function () {
     console.log("      live rate:", ethers.formatEther(rate), "principal tokens:", ethers.formatEther(principal));
   });
 
-  it("cap is USD: 2x with <2 directs, 3x with 2+, income cut to the USD room, independent of price", async function () {
+  it("normal user cap is USD: 3x total, working income cut to 1x whatever the directs, independent of price", async function () {
     const { owner, u, token, staking } = await deploy();
     const [a, b, c, d] = u;
-    await join(staking, a, owner, 10); // 1 direct later -> 2x = $20
-    expect(await staking.capOf(a.address)).to.equal(e(20));
-    await join(staking, b, a, 1000); // direct income would be $50 -> cut to $20
-    expect(await staking.capOf(a.address)).to.equal(e(20)); // price moved, cap did not
-    expect(await staking.capUsedUsd(a.address)).to.equal(e(20));
-    expect((await info(staking, a)).referralGains).to.equal(e(20)); // direct income is credited in USD
-
-    await join(staking, c, a, 1000); // 2 directs -> 3x = $30, only $10 more room
+    await join(staking, a, owner, 10); // 2x ROI + 1x working = $30
     expect(await staking.capOf(a.address)).to.equal(e(30));
-    expect(await staking.capUsedUsd(a.address)).to.equal(e(30));
+    await join(staking, b, a, 1000); // direct income would be $50 -> cut to the $10 working room
+    expect(await staking.capOf(a.address)).to.equal(e(30)); // price moved, cap did not
+    expect(await staking.capUsedUsd(a.address)).to.equal(e(10));
+    expect((await info(staking, a)).referralGains).to.equal(e(10)); // direct income is credited in USD
+
+    await join(staking, c, a, 1000); // 2 directs: no change for normal users
+    expect(await staking.capOf(a.address)).to.equal(e(30));
+    expect(await staking.capUsedUsd(a.address)).to.equal(e(10));
 
     const before = await info(staking, a);
-    await join(staking, d, a, 1000); // cap full: nothing more
+    await join(staking, d, a, 1000); // working room full: nothing more
     const after = await info(staking, a);
     expect(after.referralGains).to.equal(before.referralGains);
-    expect(await staking.capUsedUsd(a.address)).to.equal(e(30));
+    expect(await staking.capUsedUsd(a.address)).to.equal(e(10));
   });
 
   it("income withdrawal: USDT paid from the token contract, 5% creator + 5% to the spot pool, 90% to user", async function () {

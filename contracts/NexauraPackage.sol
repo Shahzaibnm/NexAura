@@ -53,10 +53,12 @@ contract NexauraPackage {
     Package[] public packages;
     uint256 public fillIndex; // first package in the line not yet filled to 3x
     mapping(address => uint256[]) internal userPackages;
+    mapping(uint256 => address[]) internal fillers; // package id => buyers whose purchase filled it, in order
     mapping(address => uint256) public firstBuyTime;
     mapping(address => uint256) public quickDirects; // directs whose first purchase was in the window
     mapping(address => uint256) public totalInvested; // USD, all packages bought
     mapping(address => uint256) public totalEarned; // USD, referral + 15%/20% income paid
+    mapping(address => uint256) internal referralEarned; // USD, the 5% referral part of totalEarned
     mapping(address => uint256) public withdrawalWallet; // USD credited, not yet withdrawn
 
     bool private locked;
@@ -110,6 +112,7 @@ contract NexauraPackage {
         if (referrer != address(0)) {
             uint256 refAmt = _capped(referrer, (price * REFERRAL_BP) / BP_DENOM);
             if (refAmt > 0) {
+                referralEarned[referrer] += refAmt;
                 withdrawalWallet[referrer] += refAmt;
                 emit ReferralPaid(referrer, msg.sender, refAmt);
             }
@@ -122,10 +125,24 @@ contract NexauraPackage {
         Package storage p = packages[fillIndex];
         uint256 need = p.amount * FILL_MULT - p.filled;
         p.filled += amount < need ? amount : need;
+        fillers[fillIndex].push(msg.sender);
         if (p.filled == p.amount * FILL_MULT) {
             emit PackageFilled(fillIndex);
             fillIndex++;
         }
+    }
+
+    // Income credited so far, split for display (both after the 50% cap).
+    function getIncome(
+        address user
+    ) external view returns (uint256 referralIncome, uint256 packageIncome) {
+        referralIncome = referralEarned[user];
+        packageIncome = totalEarned[user] - referralIncome;
+    }
+
+    // Users whose purchases filled package `id`, in order; the last one completed it if it is filled.
+    function getFillers(uint256 id) external view returns (address[] memory) {
+        return fillers[id];
     }
 
     // Income room left before the user hits 50% of what they invested.
@@ -180,6 +197,44 @@ contract NexauraPackage {
 
     function packagesOf(address user) external view returns (uint256[] memory) {
         return userPackages[user];
+    }
+
+    struct PackageView {
+        uint256 id;
+        uint256 amount; // USD paid
+        uint256 filled; // USD counted toward the 3x target
+        uint256 target; // 3x amount
+        uint256 buyTime;
+        uint256 unlockTime; // buyTime + 45 days: claimable from here even if never filled
+        bool isFilled;
+        bool claimed;
+        bool claimable; // canClaim right now
+        uint256 income; // 15% or 20% on claim, before the cap
+        uint256 cappedIncome; // what a claim right now would add, after the 50% cap
+    }
+
+    // Every package of `user` with its fill, claim status and expected income, for the dashboard.
+    function getUserPackages(address user) external view returns (PackageView[] memory list) {
+        uint256[] storage ids = userPackages[user];
+        list = new PackageView[](ids.length);
+        uint256 room = capRoom(user);
+        for (uint256 i; i < ids.length; i++) {
+            Package storage p = packages[ids[i]];
+            uint256 income = incomeOf(ids[i]);
+            list[i] = PackageView(
+                ids[i],
+                p.amount,
+                p.filled,
+                p.amount * FILL_MULT,
+                p.buyTime,
+                p.buyTime + LOCK_PERIOD,
+                p.filled == p.amount * FILL_MULT,
+                p.claimed,
+                canClaim(ids[i]),
+                income,
+                p.claimed ? 0 : (income < room ? income : room)
+            );
+        }
     }
 
     function packagesLength() external view returns (uint256) {
