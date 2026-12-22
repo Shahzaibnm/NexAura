@@ -83,6 +83,22 @@ describe("NexauraPackage demo", function () {
     expect(p1.claimable).to.equal(false); // not filled, not 45 days yet
   });
 
+  it("anyone registered can refer; a referrer with no stake / no package earns nothing", async function () {
+    const { owner, u, usdt, staking, pkg } = await deploy([]);
+    const [A, B, X] = u;
+    await staking.connect(A).regUser(owner.address);
+    await staking.connect(B).regUser(A.address); // A never staked: now allowed
+    expect((await staking.userInfos(B.address)).referral).to.equal(A.address);
+    await expect(staking.connect(u[3]).regUser(X.address)).to.be.revertedWith("Referral not registered");
+
+    await pkg.connect(B).buyPackage(2); // A bought no package -> no package referral income
+    expect(await pkg.withdrawalWallet(A.address)).to.equal(0n);
+
+    await usdt.connect(B).approve(await staking.getAddress(), e(100));
+    await staking.connect(B).makeStake(e(100)); // A never staked -> no direct income
+    expect((await staking.bonusInfos(A.address)).referralGains).to.equal(0n);
+  });
+
   it("getFillers: A is filled by B, C, D and B by E, F", async function () {
     const { u, pkg } = await deploy([0, 1, 2, 3, 4, 5].map((i) => [i, -1]));
     const [A, B, C, D, E, F] = u;

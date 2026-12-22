@@ -364,10 +364,8 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
 
     function regUser(address referral) external nonReentrant returns (bool) {
         require(!userInfos[msg.sender].joined, "Already registered");
-        require(
-            userInfos[referral].lastStake > 0,
-            "Referral has not staked yet"
-        );
+        // Any registered user can refer; one who has not staked earns no income (see _canEarn).
+        require(userInfos[referral].joined, "Referral not registered");
         _register(msg.sender, referral);
         return true;
     }

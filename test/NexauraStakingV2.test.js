@@ -90,11 +90,11 @@ describe("NexauraStakingV2 — full behaviour", function () {
       expect((await staking.bonusInfos(alice.address)).referralGains).to.equal(e("5.5")); // + 5% of 10 = 0.5
     });
 
-    it("rejects bad package amounts, a decreasing package, and unstaked referrals", async function () {
+    it("rejects bad package amounts, a decreasing package, and unregistered referrals", async function () {
       const { owner, u, staking } = await deploy();
       const [alice, bob] = u;
       await expect(staking.connect(bob).regUser(alice.address)).to.be.revertedWith(
-        "Referral has not staked yet"
+        "Referral not registered"
       );
       await staking.connect(alice).regUser(owner.address);
       await expect(staking.connect(alice).regUser(owner.address)).to.be.revertedWith("Already registered");
