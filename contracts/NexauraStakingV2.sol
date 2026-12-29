@@ -110,18 +110,14 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     uint256 public constant DIRECT_INCOME_BP = 500; // 5% of the full stake
     uint256 public constant MIN_PACKAGE_FOR_LEVEL_INCOME = 50 * BASE;
 
-    uint256 public constant ROI_BP = 1250; // admin users: 1.25%/day x 10 days
-    uint256 public constant NORMAL_ROI_BP = 500; // everyone else: 0.5%/day x 10 days
+    uint256 public constant NORMAL_ROI_BP = 500; // everyone: 0.5%/day x 10 days
     uint256 public constant ONE_DAY = 1 days;
     uint256 public constant MATURITY_PERIOD = 10 days;
     uint256 public constant GRACE_PERIOD = 7 days;
     uint256 public constant RANK_DAY = MATURITY_PERIOD / 10; // one "day" of rank income
     uint256 public constant RANK_DAILY_BP = 125; // 1.25% of the tier's match amount, per day
 
-    uint256 public constant WORKING_CAP_MULT = 3;
-    uint256 public constant NONWORKING_CAP_MULT = 2;
-    uint256 public constant MIN_DIRECTS_FOR_WORKING = 2;
-    // Normal users: ROI capped at 2X and working income (everything but ROI) at 1X; 3X total.
+    // ROI capped at 2X and working income (everything but ROI) at 1X; 3X total.
     uint256 public constant NORMAL_ROI_CAP_MULT = 2;
     uint256 public constant NORMAL_WORKING_CAP_MULT = 1;
 
@@ -148,14 +144,12 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     uint256 public lastDaoDistribution;
     mapping(address => uint256) public capUsedUsd; // USD of working income (all but ROI) credited, at credit time
     mapping(address => uint256) public roiCapUsedUsd; // USD of ROI credited, at credit time
-    mapping(address => bool) public isAdminUser; // package bought by the owner: 1.25%/day ROI and combined 2X/3X cap, for life
     uint256 public lastCtoDistribution;
 
     mapping(address => uint256) public lastWithdrawDay;
     mapping(address => uint256) public withdrawnToday;
     mapping(address => uint256) public totalPaidUsd; // USD of rewards actually paid out (net of fees): ROI from order claims + wallet withdrawals; never the principal
     mapping(address => uint256) public withdrawalWallet; // USDT moved here by claimAll, paid out by withdrawFromWallet
-    mapping(address => bool) public doubleFirstStake; // migrated user whose first stake still counts double
     address[] public ctoQualifiedUsers;
     mapping(address => bool) public isCtoQualified;
 
@@ -177,7 +171,7 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
 
     struct Order {
         address ownerAddress;
-        uint256 usdAmount; // package size used for cap and ROI (doubled on a migrated user's first stake)
+        uint256 usdAmount; // package size used for cap and ROI
         uint256 startTime;
         bool claimed;
     }
@@ -332,34 +326,28 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         _splitAndMint(usdAmount);
     }
 
-    // Pays `usdAmount` worth of tokens at the live rate from this contract's balance.
+    // Pays a package withdrawal in tokens at the live rate from this contract's balance. Same fees
+    // as a staking withdrawal (5% creator, 5% to the spot pool), but on `incomeUsd` only; the
+    // capital is paid in full.
     // ponytail: no insurance-pool fallback; reverts when short. Add it like claimOrder if needed.
-    function packagePay(
+    function packageWithdraw(
         address to,
-        uint256 usdAmount
+        uint256 capitalUsd,
+        uint256 incomeUsd
     ) external onlyPackage nonReentrant {
-        require(token.transfer(to, _toTokenAmount(usdAmount)), "Payout transfer failed");
-    }
-
-    // Owner-only import of existing users (wallet + referrer, in referral order so a referrer is
-    // registered before its downline). Their first stake counts as a double package (see makeStake).
-    // ponytail: wallet + referral only; extend the arrays if balances/ranks must be imported too.
-    function migrateUsers(
-        address[] calldata users,
-        address[] calldata referrals
-    ) external onlyOwner {
-        require(users.length == referrals.length, "Length mismatch");
-        for (uint256 i; i < users.length; i++) {
-            address user = users[i];
-            address referral = referrals[i];
+        uint256 creatorCut = (incomeUsd * WITHDRAW_CREATOR_BP) / BP_DENOM;
+        uint256 spotCut = (incomeUsd * WITHDRAW_SPOTBONUS_BP) / BP_DENOM;
+        dailySpotBonusPool += spotCut; // stays here as tokens, like a staking withdrawal
+        if (creatorCut > 0) {
             require(
-                user != address(0) && !userInfos[user].joined,
-                "Bad or already registered user"
+                token.transfer(creatorFeeAddress, _toTokenAmount(creatorCut)),
+                "Creator transfer failed"
             );
-            require(userInfos[referral].joined, "Referral not registered");
-            _register(user, referral);
-            doubleFirstStake[user] = true;
         }
+        require(
+            token.transfer(to, _toTokenAmount(capitalUsd + incomeUsd - creatorCut - spotCut)),
+            "Payout transfer failed"
+        );
     }
 
     function regUser(address referral) external nonReentrant returns (bool) {
@@ -375,24 +363,6 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         userInfos[user].joined = true;
         userInfos[user].daoJoinTime = block.timestamp; // each DAO tier's window starts counting from right here
         emit RegisterUser(user, referral);
-    }
-
-    // Owner buys a package for `user`, paying the USDT from the owner's wallet. An unregistered
-    // user is registered under `referral` first (any registered address, the owner included);
-    // `referral` is ignored for a user already registered. The user becomes an admin user for
-    // life (1.25%/day ROI on every order and the combined 2X/3X cap). Otherwise a normal stake.
-    function adminStake(
-        address user,
-        address referral,
-        uint256 usdAmount
-    ) external onlyOwner nonReentrant returns (bool) {
-        require(user != address(0), "Invalid user");
-        if (!userInfos[user].joined) {
-            require(userInfos[referral].joined, "Referral not registered");
-            _register(user, referral);
-        }
-        isAdminUser[user] = true;
-        return _stake(user, msg.sender, usdAmount);
     }
 
     // Credits usdAmount as directBusiness to the staker's immediate referral, and as
@@ -481,23 +451,17 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
                 GRACE_PERIOD;
     }
 
-    // USD of the newest stored package (doubled on a migrated user's first stake), 0 before any stake.
+    // USD of the newest stored package, 0 before any stake.
     function _pkgOf(address user) internal view returns (uint256) {
         uint256[] storage orders = userInfos[user].stakeOrders;
         if (orders.length == 0) return 0;
         return stakeInfos[orders[orders.length - 1]].usdAmount;
     }
 
-    // Total income cap (USD) on the newest package. Admin users: 2X, or 3X with enough directs.
-    // Normal users: 3X (2X ROI + 1X working, enforced separately by _roiRoom/_workingRoom).
+    // Total income cap (USD) on the newest package: 3X (2X ROI + 1X working, enforced
+    // separately by _roiRoom/_workingRoom).
     function _capOf(address user) internal view returns (uint256) {
-        if (!isAdminUser[user])
-            return
-                _pkgOf(user) * (NORMAL_ROI_CAP_MULT + NORMAL_WORKING_CAP_MULT);
-        uint256 mult = userInfos[user].directs.length >= MIN_DIRECTS_FOR_WORKING
-            ? WORKING_CAP_MULT
-            : NONWORKING_CAP_MULT;
-        return _pkgOf(user) * mult;
+        return _pkgOf(user) * (NORMAL_ROI_CAP_MULT + NORMAL_WORKING_CAP_MULT);
     }
 
     function _totalGains(address user) internal view returns (uint256) {
@@ -542,22 +506,18 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
     }
 
     function _roiRoom(address user) internal view returns (uint256) {
-        uint256 room = _capRoom(user);
-        if (isAdminUser[user]) return room;
         return
             _subRoom(
-                room,
+                _capRoom(user),
                 _pkgOf(user) * NORMAL_ROI_CAP_MULT,
                 roiCapUsedUsd[user]
             );
     }
 
     function _workingRoom(address user) internal view returns (uint256) {
-        uint256 room = _capRoom(user);
-        if (isAdminUser[user]) return room;
         return
             _subRoom(
-                room,
+                _capRoom(user),
                 _pkgOf(user) * NORMAL_WORKING_CAP_MULT,
                 capUsedUsd[user]
             );
@@ -606,7 +566,7 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         return _stake(msg.sender, msg.sender, usdAmount);
     }
 
-    // Stake `usdAmount` for `user`, pulling the USDT from `payer` (the user, or the owner via adminStake).
+    // Stake `usdAmount` for `user`, pulling the USDT from `payer`.
     function _stake(
         address user,
         address payer,
@@ -620,10 +580,7 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
                 usdAmount % PACKAGE_STEP == 0,
             "Invalid package amount"
         );
-        // A migrated user's first stake counts as double for package, cap, ROI and direct income;
-        // the money moved, the fees and the business volume stay on the real amount.
-        uint256 pkg = doubleFirstStake[user] ? usdAmount * 2 : usdAmount;
-        doubleFirstStake[user] = false;
+        uint256 pkg = usdAmount;
         require(usdAmount >= u.lastStake, "Package must not decrease");
 
         bool isFirstStake = u.stakeOrders.length == 0;
@@ -655,7 +612,7 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
         if (newDeposit > 0 && upline != address(0) && _canEarn(upline)) {
             uint256 directAmt = _clampUsd(
                 upline,
-                (((newDeposit * pkg) / usdAmount) * DIRECT_INCOME_BP) / BP_DENOM
+                (newDeposit * DIRECT_INCOME_BP) / BP_DENOM
             );
             if (directAmt > 0) {
                 bonusInfos[upline].referralGains += directAmt;
@@ -806,11 +763,11 @@ contract NexauraStakingV2 is Ownable, ReentrancyGuard {
             "Recycle required: buy next package first"
         );
 
-        uint256 principal = _toTokenAmount(o.usdAmount); // the full stored package comes back (doubled for a migrated first stake), paid from the contract balance, nothing minted
+        uint256 principal = _toTokenAmount(o.usdAmount); // the full stored package comes back, paid from the contract balance, nothing minted
         uint256 roi = _clampToCapRoom(
             msg.sender,
             (_toTokenAmount(o.usdAmount) *
-                (isAdminUser[msg.sender] ? ROI_BP : NORMAL_ROI_BP)) / BP_DENOM // on the package size (doubled when migrated)
+                NORMAL_ROI_BP) / BP_DENOM // on the package size
         );
         bonusInfos[msg.sender].roiGains += roi;
         bonusInfos[msg.sender].roiClaimed += roi;

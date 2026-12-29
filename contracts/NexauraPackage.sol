@@ -4,7 +4,7 @@ pragma solidity ^0.8.20;
 interface IStakingForPackage {
     function packageUser(address user) external view returns (bool joined, address referral);
     function packageMint(uint256 usdAmount) external;
-    function packagePay(address to, uint256 usdAmount) external;
+    function packageWithdraw(address to, uint256 capitalUsd, uint256 incomeUsd) external;
 }
 
 interface IUSDT {
@@ -25,6 +25,7 @@ interface IUSDT {
 // - Earnings cap: referral + 15%/20% per user stops at 50% of everything they invested
 //   (e.g. $100 + $50 invested -> $75 income, $225 out in total with the $150 back).
 //   Income over the cap is not paid; the principal is always returned in full.
+// - Withdrawal fee: same as staking (5% creator + 5% spot pool), on the income part only.
 contract NexauraPackage {
     uint256 public constant PACKAGE_PRICE_ONE = 50e18;
     uint256 public constant PACKAGE_PRICE_TWO = 100e18;
@@ -53,6 +54,7 @@ contract NexauraPackage {
     Package[] public packages;
     uint256 public fillIndex; // first package in the line not yet filled to 3x
     mapping(address => uint256[]) internal userPackages;
+    mapping(uint256 => uint256) internal claimedAmount; // package id => USD credited on claim (capital + income)
     mapping(uint256 => address[]) internal fillers; // package id => buyers whose purchase filled it, in order
     mapping(address => uint256) public firstBuyTime;
     mapping(address => uint256) public quickDirects; // directs whose first purchase was in the window
@@ -60,6 +62,7 @@ contract NexauraPackage {
     mapping(address => uint256) public totalEarned; // USD, referral + 15%/20% income paid
     mapping(address => uint256) internal referralEarned; // USD, the 5% referral part of totalEarned
     mapping(address => uint256) public withdrawalWallet; // USD credited, not yet withdrawn
+    mapping(address => uint256) public walletCapital; // capital part of withdrawalWallet (no fee on it)
 
     bool private locked;
 
@@ -67,7 +70,7 @@ contract NexauraPackage {
     event ReferralPaid(address indexed referrer, address indexed buyer, uint256 usdAmount);
     event PackageFilled(uint256 indexed id);
     event Claimed(address indexed user, uint256 indexed id, uint256 principal, uint256 income);
-    event Withdrawn(address indexed user, uint256 usdAmount);
+    event Withdrawn(address indexed user, uint256 capitalUsd, uint256 incomeUsd);
 
     modifier nonReentrant() {
         require(!locked, "Reentrant call");
@@ -182,17 +185,22 @@ contract NexauraPackage {
         require(canClaim(id), "Not claimable yet");
         p.claimed = true;
         uint256 income = _capped(msg.sender, incomeOf(id));
+        claimedAmount[id] = p.amount + income;
         withdrawalWallet[msg.sender] += p.amount + income;
+        walletCapital[msg.sender] += p.amount;
         emit Claimed(msg.sender, id, p.amount, income);
     }
 
-    // Pays the whole wallet in tokens at the live rate.
+    // Pays the whole wallet in tokens at the live rate. The 10% fee (5% creator + 5% spot pool,
+    // taken by the staking contract) is charged on the income part only, never on the capital.
     function withdraw() external nonReentrant {
         uint256 amount = withdrawalWallet[msg.sender];
         require(amount > 0, "Nothing to withdraw");
+        uint256 capital = walletCapital[msg.sender];
         withdrawalWallet[msg.sender] = 0;
-        staking.packagePay(msg.sender, amount);
-        emit Withdrawn(msg.sender, amount);
+        walletCapital[msg.sender] = 0;
+        staking.packageWithdraw(msg.sender, capital, amount - capital);
+        emit Withdrawn(msg.sender, capital, amount - capital);
     }
 
     function packagesOf(address user) external view returns (uint256[] memory) {
@@ -201,7 +209,8 @@ contract NexauraPackage {
 
     struct PackageView {
         uint256 id;
-        uint256 amount; // USD paid
+        address user;
+        uint256 amount; // USD paid (capital)
         uint256 filled; // USD counted toward the 3x target
         uint256 target; // 3x amount
         uint256 buyTime;
@@ -211,30 +220,35 @@ contract NexauraPackage {
         bool claimable; // canClaim right now
         uint256 income; // 15% or 20% on claim, before the cap
         uint256 cappedIncome; // what a claim right now would add, after the 50% cap
+        uint256 claimableAmount; // capital + cappedIncome if claimable now, else 0
+        uint256 claimedAmount; // capital + income actually credited when it was claimed, else 0
     }
 
-    // Every package of `user` with its fill, claim status and expected income, for the dashboard.
+    // Full stats of one package: fill, claim status, claimable and claimed amounts.
+    function getPackage(uint256 id) public view returns (PackageView memory v) {
+        Package storage p = packages[id];
+        uint256 room = capRoom(p.user);
+        v.id = id;
+        v.user = p.user;
+        v.amount = p.amount;
+        v.filled = p.filled;
+        v.target = p.amount * FILL_MULT;
+        v.buyTime = p.buyTime;
+        v.unlockTime = p.buyTime + LOCK_PERIOD;
+        v.isFilled = p.filled == v.target;
+        v.claimed = p.claimed;
+        v.claimable = canClaim(id);
+        v.income = incomeOf(id);
+        v.cappedIncome = p.claimed ? 0 : (v.income < room ? v.income : room);
+        v.claimableAmount = v.claimable ? p.amount + v.cappedIncome : 0;
+        v.claimedAmount = claimedAmount[id];
+    }
+
+    // Every package of `user`, same stats as getPackage, for the dashboard.
     function getUserPackages(address user) external view returns (PackageView[] memory list) {
         uint256[] storage ids = userPackages[user];
         list = new PackageView[](ids.length);
-        uint256 room = capRoom(user);
-        for (uint256 i; i < ids.length; i++) {
-            Package storage p = packages[ids[i]];
-            uint256 income = incomeOf(ids[i]);
-            list[i] = PackageView(
-                ids[i],
-                p.amount,
-                p.filled,
-                p.amount * FILL_MULT,
-                p.buyTime,
-                p.buyTime + LOCK_PERIOD,
-                p.filled == p.amount * FILL_MULT,
-                p.claimed,
-                canClaim(ids[i]),
-                income,
-                p.claimed ? 0 : (income < room ? income : room)
-            );
-        }
+        for (uint256 i; i < ids.length; i++) list[i] = getPackage(ids[i]);
     }
 
     function packagesLength() external view returns (uint256) {
