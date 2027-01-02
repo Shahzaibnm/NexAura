@@ -27,8 +27,7 @@ interface IUSDT {
 //   Income over the cap is not paid; the principal is always returned in full.
 // - Withdrawal fee: same as staking (5% creator + 5% spot pool), on the income part only.
 contract NexauraPackage {
-    uint256 public constant PACKAGE_PRICE_ONE = 50e18;
-    uint256 public constant PACKAGE_PRICE_TWO = 100e18;
+    uint256 public constant PACKAGE_STEP = 10e18; // any amount that is a multiple of $10
     uint256 public constant LOCK_PERIOD = 45 days;
     uint256 public constant QUICK_WINDOW = 4 days;
     uint256 public constant QUICK_DIRECTS = 2;
@@ -86,12 +85,12 @@ contract NexauraPackage {
         staking = IStakingForPackage(_staking);
     }
 
-    function buyPackage(uint256 _package) external nonReentrant {
-        require(_package == 1 || _package == 2, "Invalid Package");
+    // `price` in USD with 18 decimals: any multiple of $10 ($10, $30, $250, ...), no min or max.
+    function buyPackage(uint256 price) external nonReentrant {
+        require(price > 0 && price % PACKAGE_STEP == 0, "Amount must be a multiple of $10");
         (bool joined, address referrer) = staking.packageUser(msg.sender);
         require(joined, "User not Registered");
 
-        uint256 price = _package == 1 ? PACKAGE_PRICE_ONE : PACKAGE_PRICE_TWO;
         require(usdToken.transferFrom(msg.sender, address(staking), price), "USDT transfer failed");
         staking.packageMint(price);
 
